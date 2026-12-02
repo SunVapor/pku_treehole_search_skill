@@ -192,20 +192,8 @@ def _format_comments_list(comments: list, pid: int) -> str:
 
 
 def is_logged_in(client: TreeholeClient) -> bool:
-    try:
-        resp = client.un_read()
-        if resp.status_code != 200:
-            return False
-        body = resp.json()
-        if body.get("success"):
-            return True
-        # token-only sessions may still work for search
-        if body.get("message") == "请进行令牌验证":
-            probe = client.search_posts("测试", limit=1, comment_limit=0)
-            return bool(probe.get("success"))
-        return False
-    except Exception:
-        return False
+    ok, _body = client.check_auth()
+    return ok
 
 
 def ensure_authenticated(client: TreeholeClient) -> bool:
