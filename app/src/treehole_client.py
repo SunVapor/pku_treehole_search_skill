@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
 import re
+import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -17,6 +21,7 @@ import requests
 
 @dataclass(frozen=True)
 class TreeholeEndpoints:
+    get_public_key: str = "https://iaaa.pku.edu.cn/iaaa/getPublicKey.do"
     oauth_login: str = "https://iaaa.pku.edu.cn/iaaa/oauthlogin.do"
     redir_url: str = "https://treehole.pku.edu.cn/cas_iaaa_login?uuid=fc71db5799cf&plat=web"
     sso_login: str = "http://treehole.pku.edu.cn/cas_iaaa_login"
@@ -51,18 +56,59 @@ class TreeholeClient:
         self._sync_auth_header_from_cookie()
 
     def _sync_auth_header_from_cookie(self) -> None:
-        token = self.session.cookies.get("pku_token")
+        token = None
+        for c in self.session.cookies:
+            if c.name == "pku_token" and c.value:
+                token = c.value
         if token:
             self.authorization = token
             self.session.headers.update({"authorization": f"Bearer {token}"})
 
+    def _encrypt_password(self, password: str) -> tuple[str, str]:
+        """Fetch IAAA RSA public key and encrypt password with PKCS#1 v1.5."""
+        resp = self.session.get(self.endpoints.get_public_key, timeout=20)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload.get("success") or not payload.get("key"):
+            return password, ""
+
+        key_pem = payload["key"]
+        key_version = str(payload.get("version") or "")
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False, encoding="utf-8") as f:
+            f.write(key_pem)
+            pem_path = f.name
+
+        try:
+            proc = subprocess.run(
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-encrypt",
+                    "-pubin",
+                    "-inkey",
+                    pem_path,
+                    "-pkeyopt",
+                    "rsa_padding_mode:pkcs1",
+                ],
+                input=password.encode("utf-8"),
+                capture_output=True,
+                check=True,
+            )
+            encrypted = base64.b64encode(proc.stdout).decode("ascii")
+            return encrypted, key_version
+        finally:
+            if os.path.exists(pem_path):
+                os.unlink(pem_path)
+
     def oauth_login(self, username: str, password: str) -> Dict[str, Any]:
+        encrypted_password, key_version = self._encrypt_password(password)
         response = self.session.post(
             self.endpoints.oauth_login,
             data={
                 "appid": "PKU Helper",
                 "userName": username,
-                "password": password,
+                "password": encrypted_password,
+                "keyVersion": key_version,
                 "randCode": "",
                 "smsCode": "",
                 "otpCode": "",
@@ -263,6 +309,11 @@ class TreeholeClient:
 
         result = self.oauth_login(username, password)
         if result.get("success") not in (True, "true"):
+            err = result.get("errors") or {}
+            msg = err.get("msg") or result.get("message") or str(result)
+            code = err.get("code")
+            extra = " (需要图形验证码)" if result.get("showCode") else ""
+            print(f"IAAA 登录失败{f' [{code}]' if code else ''}: {msg}{extra}", file=sys.stderr)
             return False
 
         token = result.get("token")
